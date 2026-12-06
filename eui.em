@@ -295,8 +295,28 @@ void sset(uint64 key, float64 v) { store[key] = v; }
 // keeps its velocity when the target changes mid-flight (no jumps on interrupt or reverse).
 //   response: seconds per undamped oscillation (smaller = faster)
 //   damping:  1.0 = no overshoot, below 1.0 = a little bounce
+// Springs are kept by id for as long as they are asked for. A script whose labels change (a list
+// of names that come and go) makes new ids all the time, so springs nobody has asked for in two
+// minutes are dropped: one at rest starts again from its target, which is where it was.
+std::unordered_map<uint64, uint64> spring_seen;  // spring -> when it was last asked for (us)
+uint64 spring_swept = 0;
+
+void spring_sweep() {
+    if (now < spring_swept + 10000000) return;  // every ten seconds
+    spring_swept = now;
+    std::vector<uint64> stale;
+    for (auto item : spring_seen)
+        if (now > item.second + 120000000) stale.push_back(item.first);
+    for (uint64 i = 0; i < stale.size(); i += 1) {
+        store.erase(stale[i]);
+        store.erase(stale[i] ^ SALT_ANIM ^ SALT_VEL);
+        spring_seen.erase(stale[i]);
+    }
+}
+
 float64 spring(uint64 id, float64 target, float64 response, float64 damping) {
     uint64 kv = id ^ SALT_ANIM, kvel = id ^ SALT_VEL;
+    spring_seen[kv] = now;
     float64 x = sget(kv, target) - target, vel = sget(kvel, 0.0);
     if (fabs(x) < 0.0005 && fabs(vel) < 0.0005) { sset(kv, target); sset(kvel, 0.0); return target; }
     float64 w = 6.283185307 / response, nx, nv;
@@ -651,8 +671,10 @@ void begin_frame() {
     icon_budget = 16;
     seq_count = 0;
     ed_escaped = false;
+    tree_marks.clear();  // a tree_node left without its tree_pop must not pile up
 
     now = now_us();
+    spring_sweep();
     real_dt = last_frame == 0 ? 0.016 : clampf(static_cast<float64>(now - last_frame) / 1000000.0, 0.0, 0.1);
     last_frame = now;
     dt = real_dt * clampf(time_scale, 0.05, 4.0);
