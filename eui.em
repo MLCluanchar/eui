@@ -298,15 +298,17 @@ void sset(uint64 key, float64 v) { store[key] = v; }
 // Springs are kept by id for as long as they are asked for. A script whose labels change (a list
 // of names that come and go) makes new ids all the time, so springs nobody has asked for in two
 // minutes are dropped: one at rest starts again from its target, which is where it was.
-std::unordered_map<uint64, uint64> spring_seen;  // spring -> when it was last asked for (us)
-uint64 spring_swept = 0;
+// The two minutes are counted on live_us, which only runs while frames are drawn: a menu that
+// was closed for an hour has not aged its springs.
+std::unordered_map<uint64, uint64> spring_seen;  // spring -> when it was last asked for (live_us)
+uint64 spring_swept = 0, live_us = 0;
 
 void spring_sweep() {
-    if (now < spring_swept + 10000000) return;  // every ten seconds
-    spring_swept = now;
+    if (live_us < spring_swept + 10000000) return;  // every ten seconds
+    spring_swept = live_us;
     std::vector<uint64> stale;
     for (auto item : spring_seen)
-        if (now > item.second + 120000000) stale.push_back(item.first);
+        if (live_us > item.second + 120000000) stale.push_back(item.first);
     for (uint64 i = 0; i < stale.size(); i += 1) {
         store.erase(stale[i]);
         store.erase(stale[i] ^ SALT_ANIM ^ SALT_VEL);
@@ -316,7 +318,7 @@ void spring_sweep() {
 
 float64 spring(uint64 id, float64 target, float64 response, float64 damping) {
     uint64 kv = id ^ SALT_ANIM, kvel = id ^ SALT_VEL;
-    spring_seen[kv] = now;
+    spring_seen[kv] = live_us;
     float64 x = sget(kv, target) - target, vel = sget(kvel, 0.0);
     if (fabs(x) < 0.0005 && fabs(vel) < 0.0005) { sset(kv, target); sset(kvel, 0.0); return target; }
     float64 w = 6.283185307 / response, nx, nv;
@@ -334,7 +336,11 @@ float64 spring(uint64 id, float64 target, float64 response, float64 damping) {
     sset(kvel, nv);
     return target + nx;
 }
-void spring_reset(uint64 id, float64 v) { sset(id ^ SALT_ANIM, v); sset(id ^ SALT_VEL, 0.0); }
+void spring_reset(uint64 id, float64 v) {
+    spring_seen[id ^ SALT_ANIM] = live_us;
+    sset(id ^ SALT_ANIM, v);
+    sset(id ^ SALT_VEL, 0.0);
+}
 
 // Motion presets.
 float64 spring_snappy(uint64 id, float64 target) { return spring(id, target, 0.22, 1.0); }  // hover, press
@@ -508,6 +514,8 @@ void shutdown() {
     for (auto item : icon_tiles)
         if (item.second != 0) render::destroy_texture(item.second);
     icon_tiles.clear();
+    paint_backdrop = 0;
+    backdrop_frame = 0;
     paint_tried = false;
 }
 
@@ -674,9 +682,10 @@ void begin_frame() {
     tree_marks.clear();  // a tree_node left without its tree_pop must not pile up
 
     now = now_us();
-    spring_sweep();
     real_dt = last_frame == 0 ? 0.016 : clampf(static_cast<float64>(now - last_frame) / 1000000.0, 0.0, 0.1);
     last_frame = now;
+    live_us += static_cast<uint64>(real_dt * 1000000.0);
+    spring_sweep();
     dt = real_dt * clampf(time_scale, 0.05, 4.0);
     if (paused) {
         dt = step_pending ? 1.0 / 60.0 : 0.0;
