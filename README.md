@@ -54,6 +54,13 @@ it is, at the speed it has. Stills do not show it; load the demo to see:
 Put this folder, named `eui`, in your Perception scripts folder. To see the demo, load
 `eui/eui_demo.em` and open the PCX menu: `eui` appears in its taskbar.
 
+If the script list does not show files in subfolders, save this one line as `eui.em` in the
+scripts folder itself, next to the `eui` folder, and load that:
+
+```cpp
+#include "eui/eui_demo.em"
+```
+
 In your own script, include the kit (includes are resolved from the scripts folder):
 
 ```cpp

@@ -419,6 +419,53 @@ bool click_behavior(uint64 id, float64 x, float64 y, float64 w, float64 h, bool&
     return clicked;
 }
 
+// The wheel's movement in notches (up is positive). Windows counts 120 to a notch, and that may be
+// what the host passes on; smaller values are taken as notches already. A frame scrolls three at most.
+float64 wheel_notches(float64 raw) {
+    float64 n = fabs(raw) >= 30.0 ? raw / 120.0 : raw;
+    return clampf(n, -3.0, 3.0);
+}
+
+// A scroll bar in the track (x, y, 3 wide, h high): drag it, or press the track to bring it there.
+// `shown` is where the content stands, `scroll` where it is going; returns the new `scroll`.
+float64 bar_grab = 0.0;  // where on the bar the pointer took hold
+float64 scroll_bar(uint64 id, float64 x, float64 y, float64 h, float64 share, float64 min_h, float64 max_scroll, float64 shown, float64 scroll, color c) {
+    float64 bar_h = h * share;
+    if (bar_h < min_h) bar_h = min_h;
+    float64 room = h - bar_h;
+    if (max_scroll <= 0.0 || room <= 0.0) return scroll;
+    float64 bar_y = y + room * clampf(shown / max_scroll, 0.0, 1.0);
+    bool hot = hovered(x - 5.0, y, 12.0, h);
+    if (hot && mouse_pressed && active_id == 0) {
+        active_id = id;
+        bar_grab = mouse.y >= bar_y && mouse.y < bar_y + bar_h ? mouse.y - bar_y : bar_h * 0.5;
+    }
+    bool held = active_id == id && mouse_down;
+    if (held) {
+        scroll = clampf((mouse.y - bar_grab - y) / room, 0.0, 1.0) * max_scroll;
+        bar_y = y + room * (scroll / max_scroll);
+    }
+    float64 lit = clampf(spring_snappy(id, held || (hot && active_id == 0) ? 1.0 : 0.0), 0.0, 1.0);
+    float64 wide = 3.0 + 2.0 * lit;
+    fill(x + 1.5 - wide * 0.5, bar_y, wide, bar_h, with_alpha(c, static_cast<float64>(c.a) / 255.0 * (1.0 + 0.9 * lit)), wide * 0.5);
+    return scroll;
+}
+
+// Where scrolled content stands this frame: it glides to the place kept under `key`, as the lists do.
+float64 scroll_glide(uint64 key) { return spring_snappy(key ^ (2 * GOLDEN), sget(key, 0.0)); }
+
+// The end of a scrolling area: the wheel (when `wheel`) and the bar move the place kept under `key`.
+void scroll_end(uint64 key, bool wheel, float64 max_scroll, float64 bar_x, float64 bar_y, float64 bar_h, float64 share, color c) {
+    float64 scroll = sget(key, 0.0);
+    if (wheel) scroll -= scroll_delta * 40.0;
+    scroll = clampf(scroll, 0.0, max_scroll);
+    if (max_scroll > 0.0) {
+        float64 dragged = scroll_bar(key ^ GOLDEN, bar_x, bar_y, bar_h, share, 24.0, max_scroll, sget(key ^ (2 * GOLDEN) ^ SALT_ANIM, scroll), scroll, c);
+        if (dragged != scroll) { scroll = dragged; spring_reset(key ^ (2 * GOLDEN), scroll); }  // it follows the pointer at once
+    }
+    sset(key, scroll);
+}
+
 bool key_hit(int64 code) { return code >= 0 && code < 256 && keys_polling && key_edge[code]; }
 
 std::string key_name(int64 code) {
@@ -708,7 +755,7 @@ void begin_frame() {
     disabled = false;
     same_pending = false;
     row_pending = false;
-    scroll_delta = get_scroll_delta();
+    scroll_delta = wheel_notches(get_scroll_delta());
     if (!mouse_down && !mouse_released) active_id = 0;
 
     // The keyboard is only polled while something wants it.
@@ -773,7 +820,7 @@ bool begin_window(const std::string& title, float64 x, float64 y, float64 w, flo
     paint_cut = true; paint_cut_top = clip_top; paint_cut_bottom = clip_bottom;
     cur_x = win_x + theme.padding;
     cur_w = win_w - theme.padding * 2.0 - 6.0;
-    content_top = clip_top + theme.padding - sget(win_id ^ SALT_SCROLL, 0.0);
+    content_top = clip_top + theme.padding - floor(scroll_glide(win_id ^ SALT_SCROLL) + 0.5);
     cur_y = content_top;
     in_window = true;
     win_drawn = true;
@@ -785,18 +832,10 @@ void end_window() {
     render::clip_pop();
     paint_cut = false;
     float64 view_h = clip_bottom - clip_top;
-    float64 content_h = cur_y - content_top + theme.padding;
+    float64 content_h = theme.padding + cur_y - content_top + theme.padding;  // with the space above it
     float64 max_scroll = content_h > view_h ? content_h - view_h : 0.0;
-    float64 scroll = sget(win_id ^ SALT_SCROLL, 0.0);
-    if (!input_blocked && scroll_delta != 0.0 && in_rect(win_x, clip_top, win_w, view_h)) scroll -= scroll_delta * 40.0;
-    scroll = clampf(scroll, 0.0, max_scroll);
-    sset(win_id ^ SALT_SCROLL, scroll);
-    if (max_scroll > 0.0) {
-        float64 bar_h = view_h * view_h / content_h;
-        if (bar_h < 24.0) bar_h = 24.0;
-        float64 bar_y = clip_top + (view_h - bar_h) * (scroll / max_scroll);
-        fill(win_x + win_w - 6.0, bar_y + 2.0, 3.0, bar_h - 4.0, theme.border, 1.5);
-    }
+    scroll_end(win_id ^ SALT_SCROLL, !input_blocked && in_rect(win_x, clip_top, win_w, view_h), max_scroll,
+               win_x + win_w - 6.0, clip_top + 2.0, view_h - 4.0, view_h / content_h, theme.border);
     in_window = false;
     win_drawn = false;
 }
@@ -3810,6 +3849,10 @@ bool list_box(const std::string& label_text, const std::vector<std::string>& ite
         scroll_delta = 0.0;  // the page under it stays put
     }
     target = clampf(target, 0.0, max_scroll);
+    if (max_scroll > 0.0) {
+        float64 dragged = scroll_bar(kid(id ^ SALT_SCROLL, 1), x + w - 5.0, y + 12.0, h - 24.0, h / content, 20.0, max_scroll, sget(kid(id, 1) ^ SALT_ANIM, target), target, ink_a(0.20));
+        if (dragged != target) { target = dragged; spring_reset(kid(id, 1), target); }  // it follows the pointer at once
+    }
     sset(id ^ SALT_SCROLL, target);
     float64 scroll = floor(spring_snappy(kid(id, 1), target) + 0.5);
     float64 saved_top = clip_top, saved_bottom = clip_bottom;
@@ -3828,11 +3871,6 @@ bool list_box(const std::string& label_text, const std::vector<std::string>& ite
     render::clip_pop();
     clip_top = saved_top;
     clip_bottom = saved_bottom;
-    if (max_scroll > 0.0) {
-        float64 bar_h = (h - 24.0) * h / content;
-        if (bar_h < 20.0) bar_h = 20.0;
-        fill(x + w - 5.0, y + 12.0 + (h - 24.0 - bar_h) * (scroll / max_scroll), 3.0, bar_h, ink_a(0.20), 1.5);
-    }
     return changed;
 }
 
@@ -5176,17 +5214,12 @@ void close_page() {
     row_pending = false;
     render::clip_pop();
     paint_cut = false;
-    float64 view_h = hub_body_h, content_h = cur_y - content_top + theme.padding;
+    // 22 above the content (see open_page) and as much below: the last widget's gap and 14 more
+    float64 view_h = hub_body_h, content_h = 22.0 + cur_y - content_top + 14.0;
+    float64 track = hub_foot_h > 0.0 ? view_h - 4.0 : view_h - 22.0;  // clear of the resize grip
     float64 max_scroll = content_h > view_h ? content_h - view_h : 0.0;
-    float64 scroll = sget(page_id ^ SALT_SCROLL, 0.0);
-    if (!input_blocked && scroll_delta != 0.0 && in_rect(page_x, hub_body_y, page_w, view_h)) scroll -= scroll_delta * 40.0;
-    scroll = clampf(scroll, 0.0, max_scroll);
-    sset(page_id ^ SALT_SCROLL, scroll);
-    if (max_scroll > 0.0) {
-        float64 bar_h = view_h * view_h / content_h;
-        if (bar_h < 24.0) bar_h = 24.0;
-        fill(page_x + page_w - 7.0, hub_body_y + (view_h - bar_h) * (scroll / max_scroll) + 2.0, 3.0, bar_h - 4.0, with_alpha(theme.text, 0.18), 1.5);
-    }
+    scroll_end(page_id ^ SALT_SCROLL, !input_blocked && in_rect(page_x, hub_body_y, page_w, view_h), max_scroll,
+               page_x + page_w - 8.0, hub_body_y + 2.0, track, view_h / content_h, with_alpha(theme.text, 0.18));
     if (page_ghost) { input_blocked = page_saved_block; page_ghost = false; }
     clip_top = hub_body_y;
     clip_bottom = win_y + win_h - 1.0;
@@ -5208,7 +5241,7 @@ void open_page(uint64 id, const std::string& title, const std::string& note, flo
     paint_cut = true; paint_cut_top = clip_top; paint_cut_bottom = clip_bottom;
     cur_x = page_x + 20.0;
     cur_w = page_w - 40.0 - 6.0;
-    content_top = floor(clip_top + 22.0 - sget(page_id ^ SALT_SCROLL, 0.0) + offset + 0.5);
+    content_top = floor(clip_top + 22.0 - scroll_glide(page_id ^ SALT_SCROLL) + offset + 0.5);
     cur_x = floor(cur_x + 0.5);
     cur_y = content_top;
     col_active = false;
@@ -5337,7 +5370,7 @@ void end_hub() {
     fill(x + 1.0, y, w - 1.0, h, with_alpha(theme.sidebar, 0.55), 0.0);
     fill(x + w - 1.0, y, 1.0, h, with_alpha(theme.text, 0.07), 0.0);
     float64 side_scroll = sget(win_id ^ SALT_SIDE, 0.0);
-    float64 iy = y + 8.0 - side_scroll, ix = x + 8.0, iw = w - 17.0, item = 36.0;
+    float64 iy = y + 8.0 - floor(scroll_glide(win_id ^ SALT_SIDE) + 0.5), ix = x + 8.0, iw = w - 17.0, item = 36.0;
     float64 list_top = iy;
     clip_top = y;
     clip_bottom = y + h;
